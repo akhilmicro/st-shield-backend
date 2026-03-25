@@ -7,6 +7,7 @@ const Razorpay = require('razorpay');
 const fs = require('fs').promises;
 
 const { savePolicy } = require('./models/Policy');
+const { getActivePlans, getPlanById } = require('./models/ProductPlan');
 const { sendCustomerConfirmationEmail, sendCompanyAcknowledgmentEmail } = require('./utils/emailService');
 const logger = console;
 const requestLogger = (req, res, next) => next();
@@ -20,10 +21,6 @@ const PORT = process.env.PORT || 3001;
 
 // In-memory store for order amounts to prevent price tampering
 const orderStore = new Map();
-const planPrices = {
-  'student-shield': 99900,        // ₹999 * 100 paise
-  'student-shield-plus': 199900,   // ₹1999 * 100 paise
-};
 
 // Initialize Razorpay only if credentials are available
 let razorpay = null;
@@ -235,10 +232,15 @@ app.get('/health/metrics', (req, res) => {
 // Helper function to check DynamoDB connection
 async function checkDynamoDBConnection() {
     try {
-        // Try to access DynamoDB (this will be caught if AWS credentials are wrong)
-        const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
-        const client = new DynamoDBClient({ region: process.env.AWS_REGION });
-        return { status: 'connected', region: process.env.AWS_REGION };
+        const { ListTablesCommand } = require('@aws-sdk/client-dynamodb');
+        const { client } = require('./config/db');
+        const result = await client.send(new ListTablesCommand({}));
+        return {
+            status: 'connected',
+            region: process.env.AWS_REGION,
+            endpoint: process.env.DYNAMODB_ENDPOINT || 'AWS Cloud',
+            tables: result.TableNames,
+        };
     } catch (error) {
         logger.error('DynamoDB connection check failed', { error: error.message });
         return { status: 'error', error: error.message };
@@ -270,6 +272,31 @@ app.use((error, req, res, next) => {
         message: 'Internal server error',
         ...(process.env.NODE_ENV === 'development' && { error: error.message })
     });
+});
+
+// GET /api/plans: return active product plans for frontend
+app.get('/api/plans', async (req, res) => {
+    try {
+        const plans = await getActivePlans();
+        res.json({ success: true, plans });
+    } catch (error) {
+        logger.error('Failed to fetch plans', { error: error.message });
+        res.status(500).json({ success: false, message: 'Failed to fetch plans' });
+    }
+});
+
+// GET /api/plans/:planId: return single plan details
+app.get('/api/plans/:planId', async (req, res) => {
+    try {
+        const plan = await getPlanById(req.params.planId);
+        if (!plan) {
+            return res.status(404).json({ success: false, message: 'Plan not found' });
+        }
+        res.json({ success: true, plan });
+    } catch (error) {
+        logger.error('Failed to fetch plan', { error: error.message, planId: req.params.planId });
+        res.status(500).json({ success: false, message: 'Failed to fetch plan' });
+    }
 });
 
 // POST /api/verify-payment: verify payment signature and amount
@@ -493,13 +520,23 @@ app.post('/api/verify-payment', validatePaymentRequest, async (req, res) => {
 // POST /api/create-order: create Razorpay order and store amount
 app.post('/api/create-order', async (req, res) => {
     const { planType } = req.body;
-    // Determine amount from trusted server-side mapping
-    const amount = planPrices[planType];
-    const currency = 'INR';
-    if (!amount) {
-        logger.error('Create order failed: Invalid plan type', { planType, ip: req.ip });
+
+    // Fetch trusted price from the database
+    let plan;
+    try {
+        plan = await getPlanById(planType);
+    } catch (err) {
+        logger.error('Create order failed: DB lookup error', { error: err.message, planType });
+        return res.status(500).json({ error: 'Could not look up plan' });
+    }
+
+    if (!plan || !plan.active) {
+        logger.error('Create order failed: Invalid or inactive plan', { planType, ip: req.ip });
         return res.status(400).json({ error: 'Invalid plan type' });
     }
+
+    const amount = plan.priceInPaise;
+    const currency = plan.currency || 'INR';
     
     // Create order with trusted amount
     if (!razorpay) {

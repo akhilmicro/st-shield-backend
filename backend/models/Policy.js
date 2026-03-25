@@ -1,11 +1,8 @@
 // Initialize DynamoDB Document Client
-const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
-const { DynamoDBDocumentClient, PutCommand, ScanCommand } = require('@aws-sdk/lib-dynamodb');
-require('dotenv').config();
+const { PutCommand, ScanCommand } = require('@aws-sdk/lib-dynamodb');
+const { ddbDocClient } = require('../config/db');
 
-const client = new DynamoDBClient({ region: process.env.AWS_REGION });
-const ddbDocClient = DynamoDBDocumentClient.from(client);
-const TABLE_NAME = process.env.DYNAMODB_TABLE_NAME;
+const TABLE_NAME = process.env.DYNAMODB_TABLE_NAME || 'Policies';
 
 /**
  * Save a policy item to DynamoDB
